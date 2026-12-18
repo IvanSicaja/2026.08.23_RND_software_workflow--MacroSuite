@@ -1152,6 +1152,10 @@ class IngredientPickerDialog(QDialog):
     def get_result(self):
         text = self.name_combo.currentText().strip()
         amount = self.amount_spin.value()
+        if not text:
+            return None
+
+        # Strategy 1: exact match on display text or name
         for display, itype, name in self._name_items:
             if display == text or name.lower() == text.lower():
                 if itype == "meal":
@@ -1160,10 +1164,32 @@ class IngredientPickerDialog(QDialog):
                     for ing in self._all_ings:
                         if ing.name == name:
                             return (ing.id, amount)
-                    break
+
+        # Strategy 2: text ends with name (handles "[Ingredient]  " prefix)
+        for display, itype, name in self._name_items:
+            if text.lower().endswith(name.lower()):
+                if itype == "meal":
+                    return MenuEntry("meal", name, amount)
+                else:
+                    for ing in self._all_ings:
+                        if ing.name == name:
+                            return (ing.id, amount)
+
+        # Strategy 3: name is contained in text
+        for display, itype, name in self._name_items:
+            if name.lower() in text.lower():
+                if itype == "meal":
+                    return MenuEntry("meal", name, amount)
+                else:
+                    for ing in self._all_ings:
+                        if ing.name == name:
+                            return (ing.id, amount)
+
+        # Strategy 4: direct ingredient name match
         for ing in self._all_ings:
             if ing.name.lower() == text.lower():
                 return (ing.id, amount)
+
         return None
 
 
@@ -1808,6 +1834,7 @@ class MealsTab(QWidget):
         return self.meals.get(i.text()) if i else None
 
     def _on_select(self, cur, prev=None):
+        self.detail.clearSpans()
         meal = self._cur()
         if not meal:
             self.title_lbl.setText("Select a meal")
@@ -1839,6 +1866,7 @@ class MealsTab(QWidget):
         if not meal: return
         n = len(meal.items)
         nk = self._nutr_keys
+        self.detail.clearSpans()
         self.detail.setSortingEnabled(False)
         self.detail.setRowCount(n + 2)
         for r, mi in enumerate(meal.items):
@@ -2036,6 +2064,7 @@ class MenusTab(QWidget):
         return self.menus.get(i.text()) if i else None
 
     def _on_select(self, cur, prev=None):
+        self.detail.clearSpans()
         menu = self._cur()
         if not menu:
             self.title_lbl.setText("Select a menu")
@@ -2067,6 +2096,7 @@ class MenusTab(QWidget):
         if not menu: return
         ni = len(menu.items)
         nk = self._nutr_keys
+        self.detail.clearSpans()
         self.detail.setSortingEnabled(False); self.detail.setRowCount(ni + 2)
         for r, entry in enumerate(menu.items):
             self.detail.setItem(r, 0, QTableWidgetItem(entry.item_type.capitalize()))
