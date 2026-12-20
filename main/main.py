@@ -2216,6 +2216,359 @@ class MenusTab(QWidget):
         m.items.pop(row); self._refresh(); self.data_changed.emit()
 
 
+# ━━━━━━━━━━━━━━━━━━ CONVERTER TAB ━━━━━━━━━━━━━━━━━━━━
+
+class _ConverterPanel(QFrame):
+    """One side of the converter — ingredient/meal selector + weight + energy display."""
+    weight_changed = Signal()      # emitted when weight spinbox changes
+    selection_changed = Signal()   # emitted when item selection changes
+
+    def __init__(self, title: str, parent=None):
+        super().__init__(parent)
+        self.setObjectName("converterPanel")
+        self.setStyleSheet(
+            f"QFrame#converterPanel {{ background: {C_CARD}; border: 1px solid {C_BORDER};"
+            f"  border-radius: 12px; }}"
+        )
+        self._ingredients: Dict[int, Ingredient] = {}
+        self._meals: Dict[str, 'Meal'] = {}
+        self._selected_type: str = ""   # "ingredient" or "meal"
+        self._selected_name: str = ""
+        self._suppress = False          # suppress value_changed during programmatic updates
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(24, 24, 24, 24)
+        lay.setSpacing(16)
+
+        # Title
+        tlbl = QLabel(title)
+        tlbl.setStyleSheet(f"font-size: 18px; font-weight: 600; color: {C_TEXT}; background: transparent;")
+        lay.addWidget(tlbl)
+
+        # Name selector (editable combo with [Ingredient]/[Meal] prefixes)
+        form = QFormLayout()
+        form.setSpacing(12)
+
+        self.name_combo = QComboBox()
+        self.name_combo.setEditable(True)
+        self.name_combo.setInsertPolicy(QComboBox.NoInsert)
+        self.name_combo.setMinimumWidth(300)
+        self.name_combo.currentTextChanged.connect(self._on_name_changed)
+        form.addRow("Name", self.name_combo)
+
+        # Weight input
+        self.weight_spin = QDoubleSpinBox()
+        self.weight_spin.setRange(0.1, 99999)
+        self.weight_spin.setDecimals(1)
+        self.weight_spin.setValue(100)
+        self.weight_spin.setSuffix(" g")
+        self.weight_spin.valueChanged.connect(self._on_weight_changed)
+        form.addRow("Weight", self.weight_spin)
+
+        lay.addLayout(form)
+
+        # Energy display — large, prominent
+        energy_frame = QFrame()
+        energy_frame.setStyleSheet(
+            f"background: {C_CARD2}; border: 1px solid {C_BORDER2}; border-radius: 8px;"
+        )
+        elay = QVBoxLayout(energy_frame)
+        elay.setContentsMargins(16, 16, 16, 16)
+        elay.setSpacing(8)
+
+        self.kcal_label = QLabel("— kcal")
+        self.kcal_label.setStyleSheet(
+            f"font-size: 32px; font-weight: 700; color: {C_ACCENT}; background: transparent;"
+        )
+        self.kcal_label.setAlignment(Qt.AlignCenter)
+        elay.addWidget(self.kcal_label)
+
+        self.kj_label = QLabel("— kJ")
+        self.kj_label.setStyleSheet(
+            f"font-size: 16px; font-weight: 500; color: {C_TEXT2}; background: transparent;"
+        )
+        self.kj_label.setAlignment(Qt.AlignCenter)
+        elay.addWidget(self.kj_label)
+
+        lay.addWidget(energy_frame)
+
+        # Nutrition details table
+        self.nutr_table = QTableWidget()
+        self.nutr_table.setColumnCount(2)
+        self.nutr_table.setHorizontalHeaderLabels(["Nutrient", "Value"])
+        self.nutr_table.horizontalHeader().setStretchLastSection(True)
+        self.nutr_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.nutr_table.verticalHeader().setVisible(False)
+        self.nutr_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.nutr_table.setSelectionMode(QAbstractItemView.NoSelection)
+        self.nutr_table.setAlternatingRowColors(True)
+        self.nutr_table.setMaximumHeight(280)
+        lay.addWidget(self.nutr_table)
+
+        lay.addStretch()
+
+        self._name_items: List[Tuple[str, str, str]] = []  # (display, type, name)
+
+    def set_data(self, ingredients: Dict[int, Ingredient], meals: Dict[str, 'Meal']):
+        self._ingredients = ingredients
+        self._meals = meals
+        self._populate_names()
+
+    def _populate_names(self):
+        self.name_combo.blockSignals(True)
+        self.name_combo.clear()
+        self._name_items = []
+        for mn in sorted(self._meals.keys()):
+            self._name_items.append((f"[Meal]  {mn}", "meal", mn))
+        for ing in sorted(self._ingredients.values(), key=lambda i: i.name.lower()):
+            self._name_items.append((f"[Ingredient]  {ing.name}", "ingredient", ing.name))
+        display = [it[0] for it in self._name_items]
+        self.name_combo.addItems(display)
+        # Completer
+        c = QCompleter(display)
+        c.setCaseSensitivity(Qt.CaseInsensitive)
+        c.setFilterMode(Qt.MatchContains)
+        c.popup().setStyleSheet(
+            f"background: #3a3a3c; color: {C_TEXT}; border: 1px solid {C_BORDER2};"
+            f"selection-background-color: {C_ACCENT}; outline: none; font-size: 13px;"
+        )
+        self.name_combo.setCompleter(c)
+        self.name_combo.setCurrentText("")
+        self.name_combo.lineEdit().setPlaceholderText("e.g. Chicken breast")
+        self.name_combo.blockSignals(False)
+
+    def _resolve_selection(self, text: str):
+        """Resolve typed/selected text to (type, name)."""
+        text = text.strip()
+        if not text:
+            return "", ""
+        # Direct match in items
+        for display, itype, name in self._name_items:
+            if display == text:
+                return itype, name
+        # Try without prefix
+        for display, itype, name in self._name_items:
+            if name == text:
+                return itype, name
+        # Partial match
+        for display, itype, name in self._name_items:
+            if text.lower() in display.lower():
+                return itype, name
+        return "", ""
+
+    def _on_name_changed(self, text):
+        t, n = self._resolve_selection(text)
+        self._selected_type = t
+        self._selected_name = n
+        self._update_display()
+        if not self._suppress:
+            self.selection_changed.emit()
+
+    def _on_weight_changed(self, val):
+        self._update_display()
+        if not self._suppress:
+            self.weight_changed.emit()
+
+    def get_energy_per_100g(self) -> float:
+        """Return kcal per 100g for the selected item, or 0."""
+        if self._selected_type == "ingredient":
+            for ing in self._ingredients.values():
+                if ing.name == self._selected_name:
+                    return ing.energy_kcal
+        elif self._selected_type == "meal":
+            meal = self._meals.get(self._selected_name)
+            if meal:
+                return self._meal_kcal_per_100g(meal)
+        return 0.0
+
+    def get_total_kcal(self) -> float:
+        """Return total kcal for current selection and weight."""
+        e = self.get_energy_per_100g()
+        return e * self.weight_spin.value() / 100.0
+
+    def set_weight_no_signal(self, grams: float):
+        """Set weight without emitting value_changed."""
+        self._suppress = True
+        self.weight_spin.setValue(round(grams, 1))
+        self._suppress = False
+        self._update_display()
+
+    def _meal_nutrition_per_100g(self, meal: 'Meal') -> Dict[str, float]:
+        """Calculate meal nutrition per 100g."""
+        totals = {k: 0.0 for k in NUTRITION_KEYS}
+        total_grams = 0.0
+        for mi in meal.items:
+            ing = self._ingredients.get(mi.ingredient_id)
+            if not ing:
+                continue
+            total_grams += mi.amount_grams
+            scaled = ing.scaled_nutrition(mi.amount_grams)
+            for k in NUTRITION_KEYS:
+                totals[k] += scaled[k]
+        if total_grams <= 0:
+            return totals
+        # Scale to per 100g
+        ratio = 100.0 / total_grams
+        return {k: round(v * ratio, 2) for k, v in totals.items()}
+
+    def _meal_kcal_per_100g(self, meal: 'Meal') -> float:
+        return self._meal_nutrition_per_100g(meal).get("energy_kcal", 0.0)
+
+    def _get_nutrition(self) -> Dict[str, float]:
+        """Get nutrition values for current selection scaled to current weight."""
+        grams = self.weight_spin.value()
+        if self._selected_type == "ingredient":
+            for ing in self._ingredients.values():
+                if ing.name == self._selected_name:
+                    return ing.scaled_nutrition(grams)
+        elif self._selected_type == "meal":
+            meal = self._meals.get(self._selected_name)
+            if meal:
+                per100 = self._meal_nutrition_per_100g(meal)
+                f = grams / 100.0
+                return {k: round(v * f, 2) for k, v in per100.items()}
+        return {}
+
+    def _update_display(self):
+        nutr = self._get_nutrition()
+        if nutr:
+            kcal = nutr.get("energy_kcal", 0)
+            kj = nutr.get("energy_kj", 0)
+            self.kcal_label.setText(f"{kcal:.1f} kcal")
+            self.kj_label.setText(f"{kj:.1f} kJ")
+            # Calorie color
+            if kcal < 150:
+                color = CAL_TEXT_GREEN
+            elif kcal < 400:
+                color = CAL_TEXT_YELLOW
+            else:
+                color = CAL_TEXT_ORANGE
+            self.kcal_label.setStyleSheet(
+                f"font-size: 32px; font-weight: 700; color: {color.name()}; background: transparent;"
+            )
+        else:
+            self.kcal_label.setText("— kcal")
+            self.kcal_label.setStyleSheet(
+                f"font-size: 32px; font-weight: 700; color: {C_ACCENT}; background: transparent;"
+            )
+            self.kj_label.setText("— kJ")
+
+        # Nutrition table
+        label_map = dict(NUTRITION_FIELDS)
+        # Skip energy from table (already shown above)
+        display_keys = [k for k in NUTRITION_KEYS if k not in ("energy_kcal", "energy_kj")]
+        self.nutr_table.setRowCount(len(display_keys))
+        for row, k in enumerate(display_keys):
+            lbl_item = QTableWidgetItem(label_map.get(k, k))
+            lbl_item.setForeground(QColor(C_TEXT2))
+            self.nutr_table.setItem(row, 0, lbl_item)
+            val = nutr.get(k, 0) if nutr else 0
+            val_item = QTableWidgetItem(f"{val:.1f}")
+            val_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            self.nutr_table.setItem(row, 1, val_item)
+
+    def has_selection(self) -> bool:
+        return bool(self._selected_type and self._selected_name)
+
+
+class ConverterTab(QWidget):
+    """Energy equivalence converter: compare two ingredients/meals side by side."""
+
+    def __init__(self, ing_tab, meals_tab):
+        super().__init__()
+        self.ing_tab = ing_tab
+        self.meals_tab = meals_tab
+        self._updating = False       # prevent recursive updates
+        self._build()
+
+    def _build(self):
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(20, 20, 20, 20)
+        outer.setSpacing(16)
+
+        # Header
+        hdr = QHBoxLayout()
+        title = QLabel("Energy Equivalence Converter")
+        title.setObjectName("sectionTitle")
+        title.setStyleSheet(f"font-size: 20px; font-weight: 700; color: {C_TEXT};")
+        hdr.addWidget(title)
+        hdr.addStretch()
+
+        desc = QLabel("Compare energy content — select items on each side to see how much of one equals the other")
+        desc.setStyleSheet(f"color: {C_TEXT2}; font-size: 13px;")
+        desc.setWordWrap(True)
+        hdr.addWidget(desc)
+        outer.addLayout(hdr)
+
+        # Two panels side by side
+        panels = QHBoxLayout()
+        panels.setSpacing(20)
+
+        self.left_panel = _ConverterPanel("Left Side")
+        self.right_panel = _ConverterPanel("Right Side")
+
+        # Equals sign in the middle
+        eq_frame = QFrame()
+        eq_frame.setFixedWidth(60)
+        eq_lay = QVBoxLayout(eq_frame)
+        eq_lay.setContentsMargins(0, 0, 0, 0)
+        eq_lay.addStretch()
+        eq_lbl = QLabel("⚡\n＝")
+        eq_lbl.setAlignment(Qt.AlignCenter)
+        eq_lbl.setStyleSheet(f"font-size: 28px; color: {C_ACCENT}; background: transparent;")
+        eq_lay.addWidget(eq_lbl)
+        eq_lay.addStretch()
+
+        panels.addWidget(self.left_panel, 1)
+        panels.addWidget(eq_frame)
+        panels.addWidget(self.right_panel, 1)
+        outer.addLayout(panels, 1)
+
+        # Connect signals
+        # Weight changes on one side → recalculate the other side's weight
+        self.left_panel.weight_changed.connect(lambda: self._recalc("right"))
+        self.right_panel.weight_changed.connect(lambda: self._recalc("left"))
+        # Selecting a new item on one side → recalculate THAT side's weight to match the other
+        self.left_panel.selection_changed.connect(lambda: self._recalc("left"))
+        self.right_panel.selection_changed.connect(lambda: self._recalc("right"))
+
+    def refresh(self):
+        """Reload data from ingredients and meals tabs."""
+        self._updating = True
+        ings = self.ing_tab.ingredients
+        meals = self.meals_tab.meals
+        self.left_panel.set_data(ings, meals)
+        self.right_panel.set_data(ings, meals)
+        self._updating = False
+
+    def _recalc(self, target: str):
+        """Recalculate the `target` panel's weight to match the other panel's energy.
+        target='right' → left drives, adjust right weight.
+        target='left'  → right drives, adjust left weight.
+        """
+        if self._updating:
+            return
+        self._updating = True
+        try:
+            if target == "right":
+                source, dest = self.left_panel, self.right_panel
+            else:
+                source, dest = self.right_panel, self.left_panel
+
+            if not source.has_selection() or not dest.has_selection():
+                return
+
+            source_kcal = source.get_total_kcal()
+            dest_per100 = dest.get_energy_per_100g()
+            if dest_per100 > 0:
+                needed_grams = (source_kcal / dest_per100) * 100.0
+                dest.set_weight_no_signal(needed_grams)
+            else:
+                dest.set_weight_no_signal(0)
+        finally:
+            self._updating = False
+
+
 # ━━━━━━━━━━━━━━━━━━ MAIN WINDOW ━━━━━━━━━━━━━━━━━━━━━
 
 class MainWindow(QMainWindow):
@@ -2246,10 +2599,12 @@ class MainWindow(QMainWindow):
         self.ing_tab = IngredientsTab()
         self.meals_tab = MealsTab(self.ing_tab)
         self.menus_tab = MenusTab(self.ing_tab, self.meals_tab)
+        self.converter_tab = ConverterTab(self.ing_tab, self.meals_tab)
         self.tabs = QTabWidget()
         self.tabs.addTab(self.ing_tab, "   Ingredients   ")
         self.tabs.addTab(self.meals_tab, "   Meals   ")
         self.tabs.addTab(self.menus_tab, "   Menus   ")
+        self.tabs.addTab(self.converter_tab, "   Converter   ")
         self.tabs.currentChanged.connect(self._on_tab)
         self.root.addWidget(self.tabs, 1)
         self.status = QStatusBar(); self.setStatusBar(self.status)
@@ -2337,6 +2692,7 @@ class MainWindow(QMainWindow):
     def _on_tab(self, idx):
         if idx == 1: self.meals_tab._refresh()
         elif idx == 2: self.menus_tab._refresh()
+        elif idx == 3: self.converter_tab.refresh()
 
     def _on_add_shortcut(self):
         idx = self.tabs.currentIndex()

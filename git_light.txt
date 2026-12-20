@@ -32,15 +32,15 @@ git status
 git log --oneline
 
 git commit -m "
-v1.1.7
+v1.1.8
 
 ### TODOs / To Fix
 
 ### Fixed / Improved
-- fixed meal name and weight not displaying when adding meals to a menu
-- fixed total weight calculation in menus so it always updates correctly
-- made adding individual items like egg white and egg yolk to menus fully reliable
-- ensured all menu additions work consistently on first and every subsequent try
+- added new conversion tab for energy based food and ingredient comparison
+- implemented left side selection with editable grams defaulting to 100g and energy display
+- implemented right side selection that calculates matching grams for the same energy
+- made conversion fully bidirectional so changes on either side update the other
 
 ### Added / New Features
 
